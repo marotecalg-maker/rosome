@@ -53,17 +53,27 @@ void openEpisodePlayer(
 /// Long-runners (One Piece, Naruto…) would be thousands of eager tiles, so the
 /// inline list is capped at [maxInline] and the rest open in [EpisodesScreen],
 /// which builds lazily.
+///
+/// Supply [onEpisodeSelected] to intercept taps — the callback receives the
+/// tapped [Episode] and the host is responsible for playing it (e.g. opening
+/// the inline player on the detail page). When null, taps navigate directly to
+/// the [KwikPlayerScreen] via [openEpisodePlayer], preserving existing behavior.
 class EpisodesSection extends StatelessWidget {
   const EpisodesSection({
     super.key,
     required this.match,
     required this.heroTitle,
     this.maxInline = 50,
+    this.onEpisodeSelected,
   });
 
   final Anime match;
   final String heroTitle;
   final int maxInline;
+
+  /// Optional override for episode-tap handling. When provided, the callback
+  /// fires instead of [openEpisodePlayer], and the host controls playback.
+  final void Function(Episode episode)? onEpisodeSelected;
 
   @override
   Widget build(BuildContext context) {
@@ -101,8 +111,10 @@ class EpisodesSection extends StatelessWidget {
                     servers: ep.servers,
                     watched:
                         provider.isEpisodeWatched(key, ep.number ?? ''),
-                    onTap: () => openEpisodePlayer(context,
-                        match: match, heroTitle: heroTitle, episode: ep),
+                    onTap: onEpisodeSelected != null
+                        ? () => onEpisodeSelected!(ep)
+                        : () => openEpisodePlayer(context,
+                            match: match, heroTitle: heroTitle, episode: ep),
                   ),
                   const SizedBox(height: 8),
                 ],

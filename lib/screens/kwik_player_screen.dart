@@ -8,22 +8,27 @@ import '../l10n/app_localizations.dart';
 import '../models/catalog_anime.dart';
 import '../services/kwik_extractor.dart';
 import '../services/ad_gate.dart';
+import '../theme/app_theme.dart';
 
 /// A self-contained player for kwik embed links.
 ///
 /// Give it the [Server] list from an [Episode] and it handles quality
 /// filtering, server selection and playback. It has no dependency on ads,
-/// billing or any particular design system — it styles itself from
-/// `Theme.of(context)` — so it drops into any app unchanged.
+/// billing or any particular design system.
 ///
+/// **Full-screen mode** (the default, [embedded] = false):
 /// ```dart
 /// Navigator.push(context, MaterialPageRoute(
 ///   builder: (_) => KwikPlayerScreen(
 ///     servers: episode.servers,
-///     title: '${anime.title} - ${episode.number}',
+///     title: 'Title - Episode 1',
 ///   ),
 /// ));
 /// ```
+///
+/// **Embedded mode** ([embedded] = true):
+/// The widget renders as a card inside a scroll view — no Scaffold, no AppBar.
+/// Supply [onClose] so the host can remove it and scroll the page back.
 class KwikPlayerScreen extends StatefulWidget {
   const KwikPlayerScreen({
     super.key,
@@ -31,6 +36,8 @@ class KwikPlayerScreen extends StatefulWidget {
     this.title,
     this.onBeforePlay,
     this.autoPlayFirst = true,
+    this.embedded = false,
+    this.onClose,
   });
 
   /// Servers for one episode. Entries without a URL are ignored.
@@ -39,12 +46,19 @@ class KwikPlayerScreen extends StatefulWidget {
   final String? title;
 
   /// Awaited before each playback attempt. This is the hook for anything the
-  /// host app wants to run first — a rewarded ad, a subscription check, an
-  /// analytics event. Throwing or returning normally both proceed to play.
+  /// host app wants to run first — an analytics event, a subscription check.
+  /// Throwing or returning normally both proceed to play.
   final Future<void> Function()? onBeforePlay;
 
   /// Start the highest-quality server automatically on open.
   final bool autoPlayFirst;
+
+  /// When true the widget renders inline (no Scaffold, no AppBar, card styling).
+  /// Supply [onClose] to let the host dismiss it.
+  final bool embedded;
+
+  /// Called by the close button in embedded mode.
+  final VoidCallback? onClose;
 
   @override
   State<KwikPlayerScreen> createState() => _KwikPlayerScreenState();
@@ -61,8 +75,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
   List<Server> get _servers =>
       (widget.servers ?? []).where((s) => (s.url ?? '').isNotEmpty).toList();
 
-  /// Distinct qualities, highest first. Falls back to source order for labels
-  /// that carry no parsable number.
   List<String> get _qualities {
     final seen = <String>{};
     for (final s in _servers) {
@@ -101,10 +113,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     if (url == null || url.isEmpty) return;
 
     if (kIsWeb) {
-      // kwik playback needs a native WebView + native HTTP (no CORS). A web
-      // build has neither — the fetch is CORS-blocked and webview_flutter has
-      // no web implementation — so surface a clear message instead of failing
-      // with an obscure "could not reach the host".
       setState(() {
         _activeServer = null;
         _isLoading = false;
@@ -124,9 +132,7 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     if (widget.onBeforePlay != null) {
       try {
         await widget.onBeforePlay!();
-      } catch (_) {
-        // A failing pre-play hook must never block playback.
-      }
+      } catch (_) {}
     }
     if (!mounted) return;
 
@@ -138,10 +144,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
       return;
     }
 
-    // Cloudflare serves the embed path over HTTP/2 only, and dart:io's
-    // HttpClient is HTTP/1.1-only, so the direct fetch is refused on most
-    // networks. The WebView is a real browser: hand the page to it with the
-    // Referer attached and let the host's own player run.
     if (result.error == KwikError.blocked ||
         result.error == KwikError.network ||
         result.error == KwikError.timeout) {
@@ -155,11 +157,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     });
   }
 
-  /// Plays an extracted playlist through hls.js.
-  ///
-  /// `baseUrl` is what makes this work: the WebView then sends the embed host
-  /// as the Referer for the playlist, every segment and every key request,
-  /// which is what the CDN checks.
   void _attachHlsPlayer(String m3u8Url, String embedHost) {
     final html = '''<!DOCTYPE html>
 <html>
@@ -185,7 +182,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, function () { video.play(); });
   } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-    // Safari/WKWebView play HLS natively.
     video.src = src;
     video.play();
   }
@@ -214,7 +210,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     }
   }
 
-  /// Loads the embed page itself, with the Referer the host requires.
   void _attachEmbedPage(String embedUrl, {required String fallbackMessage}) {
     final host = Uri.tryParse(embedUrl)?.host ?? 'kwik.cx';
     try {
@@ -259,8 +254,15 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     });
   }
 
+  // ----------------------------------------------------------------- build --
+
   @override
   Widget build(BuildContext context) {
+    return widget.embedded ? _buildEmbedded(context) : _buildFullScreen(context);
+  }
+
+  // Full-screen: Scaffold + AppBar, video fills the top, server list below.
+  Widget _buildFullScreen(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
       backgroundColor: Colors.black,
@@ -277,9 +279,6 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
       ),
       body: LayoutBuilder(
         builder: (context, constraints) {
-          // On short/wide viewports (web preview, phone landscape) a width-based
-          // 16:9 stage is taller than the screen and overflows the column, so
-          // cap its height and let the server list keep the remainder.
           final videoHeight = math.min(
             constraints.maxWidth * 9 / 16,
             constraints.maxHeight * 0.72,
@@ -295,38 +294,10 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
                 child: Container(
                   color: theme.scaffoldBackgroundColor,
                   child: _servers.isEmpty
-                      ? const Center(
-                          child: Text('No servers for this episode.'))
+                      ? const Center(child: Text('No servers for this episode.'))
                       : ListView(
                           padding: const EdgeInsets.all(16),
-                          children: [
-                            if (_qualities.length > 1) ...[
-                              Text('Quality',
-                                  style: theme.textTheme.titleSmall),
-                              const SizedBox(height: 8),
-                              Wrap(
-                                spacing: 8,
-                                children: [
-                                  for (final q in _qualities)
-                                    ChoiceChip(
-                                      label: Text(q),
-                                      selected: _selectedQuality == q,
-                                      onSelected: (_) {
-                                        AdGate.onTap();
-                                        setState(
-                                            () => _selectedQuality = q);
-                                      },
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 20),
-                            ],
-                            Text('Servers',
-                                style: theme.textTheme.titleSmall),
-                            const SizedBox(height: 8),
-                            for (final s in _visibleServers)
-                              _serverTile(s, theme),
-                          ],
+                          children: _buildServerListItems(theme),
                         ),
                 ),
               ),
@@ -336,6 +307,70 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
       ),
     );
   }
+
+  // Embedded: rounded card with title bar, 16:9 video, non-scrolling server list.
+  Widget _buildEmbedded(BuildContext context) {
+    final theme = Theme.of(context);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        color: Colors.black,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildEmbeddedTitleBar(),
+            AspectRatio(aspectRatio: 16 / 9, child: _buildStage()),
+            if (_servers.isNotEmpty)
+              Container(
+                color: theme.scaffoldBackgroundColor,
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: _buildServerListItems(theme),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmbeddedTitleBar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+      child: Row(
+        children: [
+          Container(
+            width: 4,
+            height: 18,
+            decoration: BoxDecoration(
+              gradient: AppColors.brand,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              widget.title ?? 'Player',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTheme.display(15, color: Colors.white),
+            ),
+          ),
+          if (widget.onClose != null)
+            IconButton(
+              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+              icon: const Icon(Icons.close_rounded, color: Colors.white),
+              onPressed: widget.onClose,
+            ),
+        ],
+      ),
+    );
+  }
+
+  // ─── video stage ───────────────────────────────────────────────────────────
 
   Widget _buildStage() {
     if (_error != null) {
@@ -384,7 +419,9 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        Offstage(offstage: !_showPlayer, child: WebViewWidget(controller: _controller!)),
+        Offstage(
+            offstage: !_showPlayer,
+            child: WebViewWidget(controller: _controller!)),
         if (!_showPlayer)
           const ColoredBox(
             color: Colors.black,
@@ -392,6 +429,35 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
           ),
       ],
     );
+  }
+
+  // ─── server list ───────────────────────────────────────────────────────────
+
+  List<Widget> _buildServerListItems(ThemeData theme) {
+    return [
+      if (_qualities.length > 1) ...[
+        Text('Quality', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final q in _qualities)
+              ChoiceChip(
+                label: Text(q),
+                selected: _selectedQuality == q,
+                onSelected: (_) {
+                  AdGate.onTap();
+                  setState(() => _selectedQuality = q);
+                },
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+      ],
+      Text('Servers', style: theme.textTheme.titleSmall),
+      const SizedBox(height: 8),
+      for (final s in _visibleServers) _serverTile(s, theme),
+    ];
   }
 
   Widget _serverTile(Server s, ThemeData theme) {
@@ -415,9 +481,9 @@ class _KwikPlayerScreenState extends State<KwikPlayerScreen> {
           active ? Icons.play_circle_fill : Icons.dns_outlined,
           color: active ? theme.colorScheme.primary : null,
         ),
-        title: Text(s.name ?? 'Server', maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: Text(s.name ?? 'Server',
+            maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: bits.isEmpty ? null : Text(bits.join('  •  ')),
-        // Each stream starts behind a rewarded ad.
         onTap: () => AdGate.showRewardedThen(() {
           if (mounted) _play(s);
         }),

@@ -86,7 +86,7 @@ class Anime {
       titleEnglish: json['title_english'] as String?,
       titleJapanese: json['title_japanese'] as String?,
       imageUrl: image,
-      trailerId: trailer?['youtube_id'] as String?,
+      trailerId: _trailerId(trailer),
       synopsis: json['synopsis'] as String?,
       type: (json['type'] ?? 'TV') as String? ?? 'TV',
       episodes: json['episodes'] as int?,
@@ -101,5 +101,18 @@ class Anime {
       genres: namesOf('genres'),
       studios: namesOf('studios'),
     );
+  }
+
+  /// Jikan now usually sends `youtube_id: null` and only carries the id inside
+  /// `embed_url` (`.../embed/<id>?...`), so fall back to pulling it from there.
+  static String? _trailerId(Map<String, dynamic>? trailer) {
+    final id = trailer?['youtube_id'] as String?;
+    if (id != null && id.isNotEmpty) return id;
+    final embed = Uri.tryParse((trailer?['embed_url'] ?? '') as String);
+    if (embed == null) return null;
+    final i = embed.pathSegments.indexOf('embed');
+    if (i < 0 || i + 1 >= embed.pathSegments.length) return null;
+    final fromEmbed = embed.pathSegments[i + 1];
+    return fromEmbed.isEmpty ? null : fromEmbed;
   }
 }

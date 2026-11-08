@@ -1,8 +1,5 @@
 import 'package:flutter/material.dart';
 
-
-import 'package:http/http.dart' as http;
-
 import '../ads/src/multi_ads_factory.dart';
 import '../config/app_config.dart' show AppConfig;
 import '../const.dart';
@@ -16,7 +13,7 @@ class LoadingScreen extends StatefulWidget {
 }
 
 class _LoadingScreenState extends State<LoadingScreen> {
-  bool isLoading = true;
+  bool _loading = true;
 
   @override
   void initState() {
@@ -26,53 +23,41 @@ class _LoadingScreenState extends State<LoadingScreen> {
 
   Future<void> _initializeApp() async {
     try {
-      var url = Uri.parse(Constants.jsonConfigUrl);
-      var response = await http.get(url);
-      if (response.statusCode == 200) {
-        // Same document carries the app flags (quotes, nbrAllow, ...) under
-        // "config"; the gate decides whether streaming is shown this session.
-        AppConfig.applyBody(response.body);
-        await AppConfig.resolve();
-        gAds = MultiAds(response.body);
+      // AppConfig.load() tries: remote → cache → defaults.
+      // It always returns, never throws. The returned body feeds the ad SDK so
+      // we don't need a separate network request. When body is null the ad SDK
+      // is not initialised (gAdsReady stays false) and AdGate degrades safely.
+      final body = await AppConfig.load();
+      await AppConfig.resolve();
+
+      if (body != null) {
+        gAds = MultiAds(body);
         await gAds.init();
         await gAds.loadAds();
         gAdsReady = true;
-
-        isInterShowed = false;
-        if (!mounted) return;
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (context) => const HomeShell()),
-        );
-      } else {
-        await Future.delayed(const Duration(seconds: 2), () {
-          _showErrorSnackbar('You are offline');
-          setState(() {
-            isLoading = false;
-          });
-        });
       }
+
+      isInterShowed = false;
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (context) => const HomeShell()),
+      );
     } catch (e) {
-      print('Error initializing app: $e');
-      await Future.delayed(const Duration(seconds: 2), () {
-        _showErrorSnackbar(
-            'Failed to load configuration. Please check your internet connection.');
-        setState(() {
-          isLoading = false;
-        });
-      });
+      // Unexpected error (e.g. fatal in ad SDK). Give the user a retry.
+      debugPrint('LoadingScreen: unexpected error: $e');
+      if (!mounted) return;
+      _showErrorSnackbar('Unexpected error. Please try again.');
+      setState(() => _loading = false);
     }
   }
 
   void _showErrorSnackbar(String txt) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          txt,
-          textAlign: TextAlign.center,
-        ),
+        content: Text(txt, textAlign: TextAlign.center),
         backgroundColor: const Color(0xff33FD24),
-        duration: const Duration(seconds: 1),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
@@ -91,7 +76,7 @@ class _LoadingScreenState extends State<LoadingScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            if (isLoading)
+            if (_loading)
               Container(
                 width: 50,
                 height: 50,
@@ -115,14 +100,10 @@ class _LoadingScreenState extends State<LoadingScreen> {
                   ),
                 ),
                 onPressed: () {
-                  setState(() {
-                    isLoading = true;
-                  });
+                  setState(() => _loading = true);
                   _initializeApp();
                 },
-                child: Text(
-                  'Try Again',
-                ),
+                child: const Text('Try Again'),
               ),
           ],
         ),

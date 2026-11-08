@@ -15,14 +15,28 @@ import 'ui_kit.dart';
 /// and picking a specific episode is handled by [EpisodesSection] on the detail
 /// screen. This widget lives outside the detail screen so that screen never has
 /// to import the catalog's `Anime` model alongside its own.
+///
+/// Supply [onPlayEpisode] to intercept the play action — the callback receives
+/// the resolved next [Episode] and the host is responsible for opening the
+/// player (e.g. the inline player on the detail page). When null the button
+/// navigates to the [KwikPlayerScreen] directly, preserving existing behavior.
 class WatchButton extends StatelessWidget {
-  const WatchButton({super.key, required this.match, required this.heroTitle});
+  const WatchButton({
+    super.key,
+    required this.match,
+    required this.heroTitle,
+    this.onPlayEpisode,
+  });
 
   /// The catalog entry (with episodes + servers) matched to the shown anime.
   final Anime match;
 
   /// Title shown in the player app bar.
   final String heroTitle;
+
+  /// Optional override for the play action. When provided, the callback fires
+  /// with the resolved next [Episode] instead of navigating to [KwikPlayerScreen].
+  final void Function(Episode episode)? onPlayEpisode;
 
   @override
   Widget build(BuildContext context) {
@@ -44,12 +58,15 @@ class WatchButton extends StatelessWidget {
     }
     final provider = context.read<AnimeProvider>();
     final key = match.title ?? heroTitle;
-    // Resume on the first not-yet-watched episode; fall back to the first.
     final next = episodes.firstWhere(
       (e) => !provider.isEpisodeWatched(key, e.number ?? ''),
       orElse: () => episodes.first,
     );
-    openEpisodePlayer(context,
-        match: match, heroTitle: heroTitle, episode: next);
+
+    if (onPlayEpisode != null) {
+      onPlayEpisode!(next);
+    } else {
+      openEpisodePlayer(context, match: match, heroTitle: heroTitle, episode: next);
+    }
   }
 }

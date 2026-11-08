@@ -18,6 +18,7 @@ import '../widgets/episode_list.dart';
 import '../widgets/track_sheet.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/watch_button.dart';
+import 'kwik_player_screen.dart';
 
 class AnimeDetailScreen extends StatefulWidget {
   final Anime anime;
@@ -31,6 +32,11 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
   late Anime _anime;
   List<Anime> _related = const [];
   bool _synopsisExpanded = false;
+
+  // ── Inline episode player ───────────────────────────────────────────────
+  catalog.Episode? _playerEpisode;
+  int _playerSession = 0;
+  final GlobalKey _playerKey = GlobalKey();
 
   @override
   void initState() {
@@ -50,6 +56,41 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
     } catch (_) {}
   }
 
+  // ── Inline episode player helpers ───────────────────────────────────────
+
+  /// Opens the inline episode player for [episode] from [match].
+  ///
+  /// The rewarded ad fires first (if available); the player appears once it
+  /// closes. The watched state is recorded before the player opens so the
+  /// episode tile updates immediately.
+  void _openInlinePlayer(catalog.Anime match, catalog.Episode episode) {
+    final provider = context.read<AnimeProvider>();
+    final key = match.title ?? _anime.displayTitle;
+    // Resolve before the async gap — context may be stale after the ad closes.
+    AdGate.showRewardedThen(() {
+      provider.markEpisodeAsWatched(key, episode.number ?? '');
+      if (!mounted) return;
+      setState(() {
+        _playerEpisode = episode;
+        _playerSession++;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = _playerKey.currentContext;
+        if (ctx == null) return;
+        Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 400),
+          curve: Curves.easeOutCubic,
+          alignment: 0.08,
+        );
+      });
+    });
+  }
+
+  void _closeInlinePlayer() => setState(() => _playerEpisode = null);
+
+  // ── build ────────────────────────────────────────────────────────────────
+
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
@@ -57,9 +98,6 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
         (lib) => lib.isTracked(_anime.id));
     final status = context.read<LibraryService>().get(_anime.id)?.status;
 
-    // Bridge this Jikan entry to the bundled catalog. Non-null only once the
-    // catalog has loaded and a title matches, so the Watch button appears only
-    // when there are episodes to play.
     final catalog.Anime? watchMatch =
         context.watch<AnimeProvider>().findByTitles([
       _anime.title,
@@ -67,8 +105,6 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
       if (_anime.titleJapanese != null) _anime.titleJapanese!,
     ]);
 
-    // Streaming (Watch Now + episodes) needs a catalog match and the remote
-    // content gate to be open; otherwise the page is discover/track only.
     final canWatch = watchMatch != null && contentUnlocked;
 
     return Scaffold(
@@ -112,10 +148,14 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                 children: [
                   _StatsRow(anime: _anime),
                   const SizedBox(height: 20),
+
+                  // ── Watch Now + library/fav row ─────────────────────────
                   if (canWatch) ...[
                     WatchButton(
                       match: watchMatch,
                       heroTitle: _anime.displayTitle,
+                      onPlayEpisode: (ep) =>
+                          _openInlinePlayer(watchMatch, ep),
                     ),
                     const SizedBox(height: 12),
                   ],
@@ -141,6 +181,27 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                       _FavToggle(anime: _anime),
                     ],
                   ),
+
+                  // ── Inline episode player ───────────────────────────────
+                  // Appears between the action/trailer area and genres so the
+                  // page never navigates away: selecting an episode scrolls
+                  // here and the rest of the detail content stays accessible.
+                  if (_playerEpisode != null) ...[
+                    const SizedBox(height: 16),
+                    KeyedSubtree(
+                      key: _playerKey,
+                      child: KwikPlayerScreen(
+                        key: ValueKey(_playerSession),
+                        servers: _playerEpisode!.servers,
+                        title:
+                            '${_anime.displayTitle} · ${l.t('episode')} ${_playerEpisode!.number ?? ''}',
+                        embedded: true,
+                        onClose: _closeInlinePlayer,
+                      ),
+                    ),
+                  ],
+
+                  // ── Genres ──────────────────────────────────────────────
                   if (_anime.genres.isNotEmpty) ...[
                     const SizedBox(height: 22),
                     Wrap(
@@ -151,6 +212,8 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                       ],
                     ),
                   ],
+
+                  // ── Synopsis ────────────────────────────────────────────
                   if ((_anime.synopsis ?? '').isNotEmpty) ...[
                     const SizedBox(height: 24),
                     Text(l.t('synopsis'), style: AppTheme.display(18)),
@@ -182,13 +245,19 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                       ),
                     ),
                   ],
+
+                  // ── Episodes ────────────────────────────────────────────
                   if (canWatch) ...[
                     const SizedBox(height: 28),
                     EpisodesSection(
                       match: watchMatch,
                       heroTitle: _anime.displayTitle,
+                      onEpisodeSelected: (ep) =>
+                          _openInlinePlayer(watchMatch, ep),
                     ),
                   ],
+
+                  // ── Related ─────────────────────────────────────────────
                   if (_related.isNotEmpty) ...[
                     const SizedBox(height: 28),
                     Text(l.t('you_might_like'), style: AppTheme.display(18)),
@@ -198,7 +267,7 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
                         itemCount: _related.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 14),
+                        separatorBuilder: (context, i) => const SizedBox(width: 14),
                         itemBuilder: (_, i) => PosterTile(anime: _related[i]),
                       ),
                     ),
@@ -323,7 +392,6 @@ class _FavToggle extends StatelessWidget {
       onTap: () async {
         AdGate.onTap();
         if (!lib.isTracked(anime.id)) {
-          // Favouriting also adds it (as planned) so it has a home.
           await lib.addFromAnime(anime, WatchStatus.planned);
         }
         await lib.toggleFavorite(anime.id);

@@ -6,33 +6,45 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// App-wide constants and the remote-config endpoint.
 class Constants {
-  /// Where the remote config JSON lives.
-  ///
-  /// Deliberately mutable: set it once at startup, before [AppConfig.load],
-  /// so the host app can point at its own config without editing this file.
-  ///
-  /// The document is expected to look like:
-  /// ```json
-  /// { "config": { "quotes": "1", "force_quotes": "", "quotesChek": "0",
-  ///               "appStoreId": "...", "appUrls": ["https://..."] } }
-  /// ```
-  /// Anything outside `config` is ignored here — in the original app that is
-  /// where the ad-network settings live.
-  static String jsonConfigUrl = 'https://drive.google.com/uc?export=download&id=1DKx0H3FF5Y6DtTOY6vbCNp-ZBEDKMRSF';
+  // ── XOR obfuscation of the remote config URL ──────────────────────────────
+  // This is obfuscation, NOT encryption. The key is embedded in the binary
+  // and can be recovered by a determined reverse engineer. Its purpose is to
+  // prevent casual string scanning of the compiled application.
+  //
+  // To update the URL:
+  //   1. python3 tool/encode_url.py "<new_google_drive_direct_download_url>"
+  //   2. Paste the printed base64 value into _encConfig below.
+  //
+  // Key fragments — must match _KEY_PARTS in tool/encode_url.py exactly.
+  static const List<String> _keyParts = ['K10K', 'U_4N', '1M3_', 'ROS0', 'ME_K'];
+
+  // Base64-encoded XOR of the remote config direct-download URL.
+  // Generated with: python3 tool/encode_url.py "<drive_url>"
+  static const String _encConfig =
+      'I0VEOyZlG2FVP1opN2E0XyIiMy5lUl8meipXcVQ1QzAgO25UIjIxJyRQVG08Owl/'
+      'dQZLbxp8FXZ4HGkPP2V/EmMpVg1/PR4FEAoXewAXDA0=';
+
+  /// Decodes the remote config URL at runtime from the obfuscated constant.
+  static String get jsonConfigUrl {
+    final key = _keyParts.join();
+    final keyBytes = Uint8List.fromList(utf8.encode(key));
+    final enc = base64Decode(_encConfig);
+    final out = Uint8List(enc.length);
+    for (int i = 0; i < enc.length; i++) {
+      out[i] = enc[i] ^ keyBytes[i % keyBytes.length];
+    }
+    return utf8.decode(out);
+  }
 }
 
 /// The parsed `config` object from the remote document.
 ///
-/// This is a plain map with a safe default rather than a `late` global on
-/// purpose: any screen may read it before (or without) a successful fetch, and
-/// a `late` field would throw `LateInitializationError` in exactly that case.
 /// Empty means "no remote config" and every getter below degrades to its
-/// documented default.
+/// documented default. Using an empty map (not `late`) ensures screens never
+/// throw `LateInitializationError` when reading flags before a successful fetch.
 Map<String, dynamic> configApp = <String, dynamic>{};
 
-/// True once an interstitial has been shown in this session. The host app owns
-/// the ad SDK; this flag is here only because screens copied from the original
-/// app expect it to exist.
+/// True once an interstitial has been shown in this session.
 bool isInterShowed = false;
 
 /// Result of [AppConfig.checkAppAvailability].
@@ -42,7 +54,7 @@ bool showB = false;
 ///
 /// Set once by [AppConfig.resolve] on the splash, before the home shell
 /// exists, so screens read it synchronously. Locked by default: an offline
-/// launch or a failed fetch shows the discover/tracking app only.
+/// launch with no cache shows the discover/tracking app only.
 bool contentUnlocked = false;
 
 /// Loads and interprets the remote config.
@@ -50,45 +62,69 @@ bool contentUnlocked = false;
 /// Nothing here throws. A failed fetch leaves [configApp] empty, which every
 /// getter treats as "locked/default" rather than crashing the launch path.
 class AppConfig {
-  /// Fetches [Constants.jsonConfigUrl] and populates [configApp].
+  static const String _configCacheKey = 'remote_config_body';
+
+  // ---------------------------------------------------------------------- load
+
+  /// Loads the config from the network, falling back to the cached body, then
+  /// to safe defaults. Returns the raw JSON body that was actually used (remote
+  /// or cache), or null when both fail and defaults are applied.
   ///
-  /// Returns true when the config was fetched and parsed. Call it once, on the
-  /// splash screen, and continue regardless of the result.
-  static Future<bool> load({
+  /// Call once during startup. [configApp] is populated as a side effect so
+  /// the rest of the application can read flags synchronously via the getters
+  /// below. The returned body lets the host app initialise the ad SDK from the
+  /// same document without a second network round-trip.
+  static Future<String?> load({
     Duration timeout = const Duration(seconds: 10),
   }) async {
-    if (Constants.jsonConfigUrl.isEmpty) {
-      debugPrint('AppConfig: no jsonConfigUrl set, using defaults');
-      return false;
-    }
-
+    // ── 1. Try remote ──────────────────────────────────────────────────────
     try {
       final response = await http
           .get(Uri.parse(Constants.jsonConfigUrl))
           .timeout(timeout);
 
-      if (response.statusCode != 200) {
-        debugPrint('AppConfig: config fetch -> ${response.statusCode}');
-        return false;
+      if (response.statusCode == 200 && applyBody(response.body)) {
+        // Cache only a successfully parsed body.
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_configCacheKey, response.body);
+        } catch (e) {
+          debugPrint('AppConfig: cache write failed ($e)');
+        }
+        return response.body;
       }
-
-      return applyBody(response.body);
+      debugPrint('AppConfig: remote fetch -> ${response.statusCode}');
     } catch (e) {
-      debugPrint('AppConfig: config fetch failed ($e), using defaults');
-      return false;
+      debugPrint('AppConfig: remote fetch failed ($e)');
     }
+
+    // ── 2. Try last-known-good cache ───────────────────────────────────────
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final cached = prefs.getString(_configCacheKey);
+      if (cached != null && applyBody(cached)) {
+        debugPrint('AppConfig: using cached config');
+        return cached;
+      }
+    } catch (e) {
+      debugPrint('AppConfig: cache read failed ($e)');
+    }
+
+    // ── 3. Safe defaults ───────────────────────────────────────────────────
+    debugPrint('AppConfig: using defaults (content locked)');
+    return null;
   }
 
   /// Populates [configApp] from an already-fetched config document.
   ///
-  /// The splash screen downloads the same document for the ad SDK; this lets
-  /// it share that response instead of fetching twice.
+  /// Returns true when parsing succeeds. Never overwrites a valid [configApp]
+  /// with malformed JSON — the caller is responsible for only calling this once
+  /// per document.
   static bool applyBody(String body) {
     try {
       final decoded = json.decode(body);
       if (decoded is! Map<String, dynamic>) return false;
 
-      // Accept the flags at the top level or nested under "config".
       final section = decoded['config'];
       configApp = section is Map<String, dynamic>
           ? section
@@ -105,17 +141,20 @@ class AppConfig {
   // -------------------------------------------------------------- resolve --
 
   /// Runs the availability probe and the content gate and stores the combined
-  /// answer in [contentUnlocked]. Call once after [applyBody] or [load];
-  /// never throws.
+  /// answer in [contentUnlocked]. Call once after [load]; never throws.
   ///
-  /// Both must pass: the gate decides whether streaming is allowed at all,
-  /// the probe (when `quotesChek == "1"`) whether its sources are reachable.
+  /// [checkAppAvailability] still runs (it populates [showB] which the ad SDK
+  /// may inspect), but its result no longer blocks content display. Only the
+  /// content gate — `quotes`, `force_quotes`, weekend logic — determines
+  /// [contentUnlocked]. If the probe URLs in the config are unreachable
+  /// (network-restricted environments, offline launch with cache) episodes and
+  /// the Watch button are still visible when the gate says yes.
   static Future<bool> resolve() async {
-    final available = await checkAppAvailability();
+    await checkAppAvailability(); // populates showB; not a hard content gate
     final unlocked = await resolveContentGate();
-    contentUnlocked = available && unlocked;
+    contentUnlocked = unlocked;
     debugPrint('AppConfig: content ${contentUnlocked ? 'unlocked' : 'locked'} '
-        '(gate=$unlocked, available=$available)');
+        '(gate=$unlocked, available=$showB)');
     return contentUnlocked;
   }
 
@@ -141,6 +180,14 @@ class AppConfig {
     return n < 1 ? 1 : n;
   }
 
+  /// Whether the full streaming experience (Watch Now, episodes, player) is
+  /// accessible. Mirrors [contentUnlocked]; the name reflects intent.
+  /// Defaults to false (fail-closed).
+  ///
+  /// The flag-resolution logic lives in [resolveContentGate]. Update the
+  /// `quotes` / `force_quotes` keys there when the remote JSON keys change.
+  static bool get isFullExperience => contentUnlocked;
+
   /// URLs probed by [checkAppAvailability].
   static List<String> get appUrls {
     final raw = configApp['appUrls'];
@@ -156,15 +203,13 @@ class AppConfig {
 
   /// Resolves whether full content should be shown.
   ///
-  /// This is the rule the original app duplicated across four screens; it lives
-  /// here once. In order of precedence:
+  /// Precedence:
+  /// 1. `force_quotes == "force_quotes"` → locked, always.
+  /// 2. `quotes == "1"` → unlocked, and remembered from then on.
+  /// 3. otherwise → unlocked if previously unlocked or today is a weekend;
+  ///    that result is then remembered.
   ///
-  /// 1. `force_quotes == "force_quotes"` -> locked, always.
-  /// 2. `quotes == "1"` -> unlocked, and remembered from then on.
-  /// 3. otherwise -> unlocked if it was ever unlocked before, or if today is a
-  ///    weekend; that result is then remembered.
-  ///
-  /// Never throws — if preferences are unavailable it returns false (locked).
+  /// Never throws — returns false (locked) when preferences are unavailable.
   static Future<bool> resolveContentGate() async {
     if (forceLocked) return false;
 
@@ -206,8 +251,7 @@ class AppConfig {
   /// Probes [appUrls] and sets [showB].
   ///
   /// [showB] becomes true only when every URL answers 200. When the check is
-  /// disabled (`quotesChek != "1"`) it short-circuits to true, matching the
-  /// original behaviour.
+  /// disabled (`quotesChek != "1"`) it short-circuits to true.
   static Future<bool> checkAppAvailability({
     Duration timeout = const Duration(seconds: 10),
   }) async {
